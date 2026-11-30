@@ -5,15 +5,17 @@ build-backend = "uv_build"
 [project]
 name = "gf-photonics-paper"
 version = "0.1.0"
-description = "Add your description here"
+description = "A pedagogical introduction to photonic chip design with GDSFactory (paper + executable notebooks)"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.12,<3.14"
 dependencies = [
-    "gdsfactory[dev]>=9.5.0",
+    "gdsfactory==9.51.0",
     "ipykernel>=6.29.5",
     "jupyter-server>=2.15.0",
     "jupytext>=1.17.0",
+    "nbconvert>=7.16",
+    "sax>=0.18",
+    "femwell>=0.1.12",
+    "pillow>=10",
+    "circulax>=0.2.7",
 ]
-
-[tool.uv.sources]
-gdsfactory = { path = "gdsfactory", editable = true }
