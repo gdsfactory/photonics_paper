@@ -45,7 +45,6 @@ project:
   toc:
     - file: paper.md
     - file: notebooks/transceiver.ipynb
-    - file: notebooks/simulation.ipynb
 
 site:
   template: book-theme

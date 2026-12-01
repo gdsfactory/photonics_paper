@@ -5,9 +5,8 @@
  * into a side-by-side layout showing code on the left and output on the right.
  */
 
-/**
- * Plugin export
- */
+import fs from 'node:fs';
+import path from 'node:path';
 
 /**
  * Remove leading # from cell ID if present.
@@ -37,13 +36,21 @@ const plugin = {
         label: {
           type: String,
           doc: 'label to reference the figure later'
+        },
+        code: {
+          type: String,
+          doc: 'File (relative to the document) shown instead of the cell source'
+        },
+        extra: {
+          type: String,
+          doc: 'Cell whose output is shown as a further panel below the output'
         }
       },
       body: {
         type: 'myst',
         doc: 'Caption text (alternative to caption option)'
       },
-      run(data) {
+      run(data, vfile) {
         // Extract and normalize the cell ID from directive arguments
         const rawId = data.arg || '';
         let id = normalizeId(rawId);
@@ -65,6 +72,20 @@ const plugin = {
         // Create the nested container structure matching the reference:
         // Outer figure container with two nested figure subcontainers
         // According to MyST embed transform code, embed nodes need source.label
+        // Code panel: the cell source, or a file read by the cell (e.g. YAML)
+        let codeNode = {
+          type: 'embed',
+          source: { label: id },
+          'remove-output': true,
+          'remove-input': false,
+          children: []
+        };
+        if (data.options?.code) {
+          const file = path.resolve(path.dirname(vfile.path), data.options.code);
+          const lang = { '.yml': 'yaml', '.yaml': 'yaml' }[path.extname(file)] ?? path.extname(file).slice(1);
+          codeNode = { type: 'code', lang, value: fs.readFileSync(file, 'utf8').trimEnd() };
+        }
+
         const outerChildren = [
           // Left side - Code only in a figure container
           {
@@ -75,17 +96,7 @@ const plugin = {
             children: [
               {
                 type: 'card',
-                children: [
-                  {
-                    type: 'embed',
-                    source: {
-                      label: id
-                    },
-                    'remove-output': true,
-                    'remove-input': false,
-                    children: []
-                  }
-                ]
+                children: [codeNode]
               }
             ]
           },
@@ -97,23 +108,37 @@ const plugin = {
             label: label.concat("-output"),
             children: [
               {
-                // type: 'card',
-                // children: [
-                //   {
-                    type: 'embed',
-                    source: {
-                      label: id
-                    },
-                    'remove-output': false,
-                    'remove-input': true,
-                    children: []
-                //   }
-                // ]
+                type: 'embed',
+                source: {
+                  label: id
+                },
+                'remove-output': false,
+                'remove-input': true,
+                children: []
               }
             ]
           }
         ];
         
+        // Optional further output panel (output of another cell)
+        if (data.options?.extra) {
+          outerChildren.push({
+            type: 'container',
+            kind: 'figure',
+            subcontainer: true,
+            label: label.concat("-extra"),
+            children: [
+              {
+                type: 'embed',
+                source: { label: normalizeId(data.options.extra) },
+                'remove-output': false,
+                'remove-input': true,
+                children: []
+              }
+            ]
+          });
+        }
+
         // Add caption if present
         if (captionNodes.length > 0) {
           outerChildren.push({

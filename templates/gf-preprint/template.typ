@@ -118,6 +118,7 @@
 #show raw.where(block: true): subpar.code-block
 #show raw.where(block: false): set text(size: 0.92em)
 #show figure.where(kind: table): set figure.caption(position: top)
+#show figure: subpar.listing  // code-only figures: caption beside the code
 #show figure.caption: set align(left)
 #show figure.caption: set par(justify: true)
 // MyST marks figures as breakable; keep figures (incl. code listings) in one piece.

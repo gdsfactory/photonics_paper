@@ -8,8 +8,7 @@ transceiver chip step by step, and every code example is printed next to its res
 | --- | --- |
 | `paper.md` | The paper (MyST Markdown). |
 | `notebooks/transceiver.ipynb` | All code examples. Cells tagged with `#| label: case-...` are embedded in the paper. `notebooks/transceiver.py` is the same notebook in jupytext "percent" format (paired). |
-| `notebooks/simulation.ipynb` | Advanced simulations (thermal tuning, CROW filter synthesis, time-domain link simulation and eye diagram with circulax); cells `#| label: sim-...`. Paired with `simulation.py`. |
-| `src/gf_photonics_paper/` | Small helpers: print-friendly rendering of components (`render.py`) and conversion of cross-sections + layer stack into polygons for FEM solvers (`geometry.py`). |
+| `src/gf_photonics_paper/` | Small helpers: print-friendly rendering of components (`render.py`), plot helpers (`plots.py`) and conversion of cross-sections + layer stack into polygons for FEM solvers (`geometry.py`). PNGs carry a `gfmeta` text chunk (figure kind, scale-bar label position) read by the Typst template. |
 | `templates/gf-preprint/` | Typst template (based on LaPreprint). `sbs.typ` lays out the code/result figures. |
 | `util/side_by_side.mjs` | MyST plugin providing the `side-by-side` directive. |
 | `references.bib` | Bibliography. |
@@ -28,7 +27,7 @@ uv run myst build --pdf --execute   # PDF -> exports/paper.pdf
 uv run myst start --execute         # web version with the executable notebook
 ```
 
-Each notebook executes in under two minutes on a laptop (`transceiver` ≈ 1 min, `simulation` ≈ 1.5 min). To run only the notebook:
+The notebook executes in about two minutes on a laptop. To run only the notebook:
 
 ```bash
 uv run jupyter nbconvert --to notebook --execute notebooks/transceiver.ipynb --output /tmp/out.ipynb

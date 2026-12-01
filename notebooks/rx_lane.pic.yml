@@ -1,0 +1,34 @@
+instances:
+  demux: {component: wdm_demux}
+  pd1: {component: ge_detector_straight_si_contacts}
+  pd2: {component: ge_detector_straight_si_contacts}
+  pd3: {component: ge_detector_straight_si_contacts}
+  pd4: {component: ge_detector_straight_si_contacts}
+  pads:
+    component: pad_array
+    settings: {columns: 8, column_pitch: 110,
+               port_orientation: 270}
+placements:
+  pads: {x: -330, y: 330}
+connections:  # photodiodes on the drop ports
+  pd1,o1: demux,d1
+  pd2,o1: demux,d2
+  pd3,o1: demux,d3
+  pd4,o1: demux,d4
+routes:
+  contacts:  # metal routes from contacts to pads
+    routing_strategy: route_bundle_electrical
+    settings: {cross_section: metal_routing,
+               sort_ports: true}
+    links:
+      pd1,top: pads,e11
+      pd1,bot: pads,e12
+      pd2,top: pads,e13
+      pd2,bot: pads,e14
+      pd3,top: pads,e15
+      pd3,bot: pads,e16
+      pd4,top: pads,e17
+      pd4,bot: pads,e18
+ports:
+  o1: demux,o1
+  o2: demux,o2

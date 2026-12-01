@@ -10,17 +10,21 @@ Jupyter representation of ``gf.Component`` (see :func:`use_paper_display`).
 
 from __future__ import annotations
 
+import base64
 import io
+import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from typing import Any
 
 import gdsfactory as gf
 from klayout import db as kdb
 import matplotlib.colors as mcolors
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from matplotlib.transforms import Bbox
 from matplotlib.patches import FancyArrow, PathPatch
 from matplotlib.path import Path
 
@@ -35,7 +39,7 @@ class RenderSettings:
     """Image width in inches; ``None`` estimates the printed width (see below)."""
     pixels: int = 1600
     """Number of pixels along the image width."""
-    margin: float = 0.05
+    margin: float = 0.03
     """Relative empty margin around the layout bounding box."""
     max_aspect: float = 3.2
     """Very elongated layouts are padded so they don't become slivers."""
@@ -139,8 +143,11 @@ def draw(component: gf.Component, ax: Any | None = None, **overrides: Any) -> An
     w, h = max(x1 - x0, 1e-3), max(y1 - y0, 1e-3)
     pad = s.margin * max(w, h)
     x0, x1, y0, y1 = x0 - pad, x1 + pad, y0 - pad, y1 + pad
-    if s.show_scale_bar:  # leave room below the layout for the scale bar
-        y0 -= 0.09 * (x1 - x0) if (x1 - x0) > (y1 - y0) else 0.06 * (y1 - y0)
+    strip = 0.0
+    if s.show_scale_bar:  # leave about 16 pt (printed) below the layout for the bar
+        width_in = s.size or _print_width((x1 - x0) / (y1 - y0))
+        strip = 16 * (x1 - x0) / (72 * width_in)
+        y0 -= strip
     w, h = x1 - x0, y1 - y0
     # Pad elongated layouts so the aspect ratio stays within bounds.
     if w / h > s.max_aspect:
@@ -150,6 +157,9 @@ def draw(component: gf.Component, ax: Any | None = None, **overrides: Any) -> An
         extra = (h / s.max_aspect - w) / 2
         x0, x1 = x0 - extra, x1 + extra
     w, h = x1 - x0, y1 - y0
+    # For print, the image is cropped to the layout (without the space for the
+    # scale bar), and the Typst template adds the room for the annotations.
+    crop = (x0, y0 + strip, x1, y1)
 
     if ax is None:
         width = s.size or _print_width(w / h)
@@ -186,6 +196,12 @@ def draw(component: gf.Component, ax: Any | None = None, **overrides: Any) -> An
                       linewidth=0.45, zorder=z)
         )
 
+    # Port arrows, port names and the scale bar are drawn here for the notebook
+    # view. For print they are left out of the PNG and typeset by the Typst
+    # template at a fixed size instead (see figure_to_png).
+    overlay = _Overlay(ax, crop)
+    fig._gf_overlay = overlay  # type: ignore[attr-defined]
+
     span = max(w, h)
     centers = [p.center for p in component.ports]
     crowded = any(
@@ -201,7 +217,7 @@ def draw(component: gf.Component, ax: Any | None = None, **overrides: Any) -> An
             length = 9 / pt_per_um  # arrows are 9 pt long in print
             dx, dy = math.cos(angle) * length, math.sin(angle) * length
             color = "#b8860b" if port.port_type == "electrical" else "#1f4e9c"
-            ax.add_patch(
+            arrow = ax.add_patch(
                 FancyArrow(px, py, dx, dy, width=0.18 * length, head_width=0.5 * length,
                            head_length=0.4 * length, length_includes_head=True,
                            color=color, zorder=10_000, linewidth=0, clip_on=False)
@@ -209,41 +225,129 @@ def draw(component: gf.Component, ax: Any | None = None, **overrides: Any) -> An
             ha = "left" if dx > 1e-9 else "right" if dx < -1e-9 else "center"
             va = "bottom" if dy > 1e-9 else "top" if dy < -1e-9 else "center"
             off = 1.25
-            ax.text(px + off * dx, py + off * dy, port.name, fontsize=s.font_size, ha=ha, va=va,
-                    color=color, zorder=10_001, fontweight="bold", clip_on=False,
-                    bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.75))
+            text = ax.text(px + off * dx, py + off * dy, port.name, fontsize=s.font_size, ha=ha,
+                           va=va, color=color, zorder=10_001, fontweight="bold", clip_on=False,
+                           bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.75))
+            overlay.artists += [arrow, text]
+            overlay.ports.append({"name": port.name, "x": px, "y": py, "color": color,
+                                  "dx": round(math.cos(angle), 6), "dy": round(math.sin(angle), 6)})
 
     if s.show_scale_bar:
         length = _nice_length(w)
         bx = x1 - 0.04 * w - length
-        by = y0 + 0.04 * h
-        ax.plot([bx, bx + length], [by, by], color="black", linewidth=1.2, solid_capstyle="butt",
-                zorder=10_002)
-        ax.text(bx + length / 2, by + 0.012 * h, _format_length(length), ha="center", va="bottom",
-                fontsize=s.font_size, zorder=10_002)
+        by = y0 + 0.02 * h
+        (bar,) = ax.plot([bx, bx + length], [by, by], color="black", linewidth=1.2,
+                         solid_capstyle="butt", zorder=9_000)
+        label = ax.text(bx + length / 2, by + 0.012 * h, _format_length(length), ha="center",
+                        va="bottom", fontsize=s.font_size, zorder=9_000,
+                        bbox=dict(boxstyle="square,pad=0.1", fc="white", ec="none"))
+        overlay.artists += [bar, label]
+        overlay.scalebar = {"label": label.get_text(), "x0": bx, "x1": bx + length, "y": by}
     return fig
 
 
-def to_png(component: gf.Component, **overrides: Any) -> bytes:
-    """Render ``component`` to PNG bytes (keyword arguments override ``settings``)."""
-    fig = draw(component, **overrides)
+@dataclass
+class _Overlay:
+    """Annotations of a layout that the Typst template typesets for print."""
+
+    ax: Any
+    crop: tuple[float, float, float, float]
+    """Part of the axes (data coordinates) that is shown in print."""
+    artists: list[Any] = field(default_factory=list)
+    ports: list[dict[str, Any]] = field(default_factory=list)
+    scalebar: dict[str, Any] | None = None
+
+    def meta(self, tight: Any, dpi: float) -> dict[str, Any]:
+        """Positions as fractions of the cropped image (y from the top)."""
+
+        def frac(x: float, y: float) -> tuple[float, float]:
+            px, py = self.ax.transData.transform((x, y))
+            return (round((px / dpi - tight.x0) / tight.width, 5),
+                    round((tight.y1 - py / dpi) / tight.height, 5))
+
+        meta: dict[str, Any] = {}
+        if self.ports:
+            meta["ports"] = []
+            for p in self.ports:
+                x, y = frac(p["x"], p["y"])
+                meta["ports"].append({**p, "x": x, "y": y})
+        if self.scalebar is not None:
+            sb = self.scalebar
+            x0, y = frac(sb["x0"], sb["y"])
+            x1, _ = frac(sb["x1"], sb["y"])
+            meta["scalebar"] = {"label": sb["label"], "x0": x0, "x1": x1, "y": y}
+        return meta
+
+    def bbox(self, dpi: float) -> Any:
+        """The print crop in inches (for ``savefig(bbox_inches=...)``)."""
+        x0, y0, x1, y1 = self.crop
+        (a, b), (c, d) = self.ax.transData.transform([(x0, y0), (x1, y1)])
+        return Bbox.from_extents(a / dpi, b / dpi, c / dpi, d / dpi)
+
+
+def figure_to_png(fig: Any, kind: str = "layout", pad_inches: float = 0.02,
+                  typeset: bool = True) -> bytes:
+    """Save a matplotlib figure as a tightly cropped PNG with paper metadata.
+
+    The PNG gets a ``gfmeta`` text chunk (JSON) with the figure ``kind``
+    ("layout" or "plot"). With ``typeset=True``, port arrows, port names and
+    the scale bar of a layout are left out of the image, the image is cropped
+    to the layout, and the positions of the annotations (as fractions of the
+    image, y from the top) are stored in the metadata instead. The Typst
+    template typesets them at the same size in every figure.
+    """
+    canvas = FigureCanvasAgg(fig)
+    canvas.draw()  # runs the (constrained) layout before measuring
+    renderer = canvas.get_renderer()
+    tight = fig.get_tightbbox(renderer).padded(pad_inches)  # including the annotations
+    meta: dict[str, Any] = {"kind": kind}
+    overlay = getattr(fig, "_gf_overlay", None)
+    hidden = []
+    if typeset and overlay is not None:
+        tight = overlay.bbox(fig.dpi)
+        meta.update(overlay.meta(tight, fig.dpi))
+        hidden = [a for a in overlay.artists if a.get_visible()]
+    for a in hidden:
+        a.set_visible(False)
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=fig.dpi, facecolor="white", bbox_inches="tight",
-                pad_inches=0.02)
+    try:
+        fig.savefig(buf, format="png", dpi=fig.dpi, facecolor="white", bbox_inches=tight,
+                    metadata={"gfmeta": json.dumps(meta)})
+    finally:
+        for a in hidden:
+            a.set_visible(True)
     return buf.getvalue()
 
 
-class _PNG:
-    def __init__(self, data: bytes) -> None:
+def to_png(component: gf.Component, typeset: bool = True, **overrides: Any) -> bytes:
+    """Render ``component`` to PNG bytes (keyword arguments override ``settings``)."""
+    return figure_to_png(draw(component, **overrides), kind="layout", typeset=typeset)
+
+
+class PNG:
+    """A PNG for print, optionally with an annotated version for the notebook.
+
+    MyST prefers ``image/png`` for the PDF, while Jupyter shows ``text/html``
+    if present. The notebook thus shows ``html`` (raster annotations) and the
+    paper the PNG (annotations typeset by Typst).
+    """
+
+    def __init__(self, data: bytes, html: bytes | None = None) -> None:
         self.data = data
+        self.html = html
 
-    def _repr_png_(self) -> bytes:
-        return self.data
+    def _repr_mimebundle_(self, include: Any = None, exclude: Any = None) -> dict[str, Any]:
+        bundle: dict[str, Any] = {"image/png": base64.b64encode(self.data).decode()}
+        if self.html is not None:
+            b64 = base64.b64encode(self.html).decode()
+            bundle["text/html"] = f'<img src="data:image/png;base64,{b64}"/>'
+        return bundle
 
 
-def show(component: gf.Component, **overrides: Any) -> _PNG:
+def show(component: gf.Component, **overrides: Any) -> PNG:
     """Return a displayable image of ``component``."""
-    return _PNG(to_png(component, **overrides))
+    fig = draw(component, **overrides)
+    return PNG(figure_to_png(fig, typeset=True), figure_to_png(fig, typeset=False))
 
 
 def use_paper_display(**overrides: Any) -> None:
@@ -252,8 +356,8 @@ def use_paper_display(**overrides: Any) -> None:
         setattr(settings, key, value)
 
     def _display(self: gf.Component) -> None:
-        from IPython.display import Image, display
+        from IPython.display import display
 
-        display(Image(data=to_png(self)))
+        display(show(self))
 
     gf.Component._ipython_display_ = _display  # type: ignore[method-assign]

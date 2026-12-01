@@ -43,7 +43,7 @@
   font-face: none,
   // The path to a bibliography file if you want to cite some external works.
   bibliography-file: none,
-  bibliography-style: "apa",
+  bibliography-style: "ieee",
   // The paper's content.
   body
 ) = {
