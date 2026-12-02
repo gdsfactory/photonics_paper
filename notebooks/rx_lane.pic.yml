@@ -1,34 +1,37 @@
 instances:
-  demux: {component: wdm_demux}
+  demux: {component: wdm_demux, settings: {pitch: 350}}
   pd1: {component: ge_detector_straight_si_contacts}
   pd2: {component: ge_detector_straight_si_contacts}
   pd3: {component: ge_detector_straight_si_contacts}
   pd4: {component: ge_detector_straight_si_contacts}
-  pads:
-    component: pad_array
-    settings: {columns: 8, column_pitch: 110,
-               port_orientation: 270}
-placements:
-  pads: {x: -330, y: 330}
-connections:  # photodiodes on the drop ports
+  gsg1: {component: gsg_pads}
+  gsg2: {component: gsg_pads}
+  gsg3: {component: gsg_pads}
+  gsg4: {component: gsg_pads}
+  input: {component: straight}
+  through: {component: straight}
+connections:  # photodiodes on the drops, pads on the contacts
   pd1,o1: demux,d1
   pd2,o1: demux,d2
   pd3,o1: demux,d3
   pd4,o1: demux,d4
+  gsg1,e1: pd1,top
+  gsg2,e1: pd2,top
+  gsg3,e1: pd3,top
+  gsg4,e1: pd4,top
+placements:
+  # optical ports at the bottom east, level with the transmitter
+  input: {port: o1, x: 595, y: -462.788, rotation: 90}
+  through: {port: o1, x: 605, y: -462.788, rotation: 90}
 routes:
-  contacts:  # metal routes from contacts to pads
-    routing_strategy: route_bundle_electrical
-    settings: {cross_section: metal_routing,
-               sort_ports: true}
-    links:
-      pd1,top: pads,e11
-      pd1,bot: pads,e12
-      pd2,top: pads,e13
-      pd2,bot: pads,e14
-      pd3,top: pads,e15
-      pd3,bot: pads,e16
-      pd4,top: pads,e17
-      pd4,bot: pads,e18
+  input:  # around the CROW and below the filter to the east
+    routing_strategy: route_bundle
+    settings: {cross_section: strip, start_straight_length: 10}
+    links: {"demux,o1": "input,o2"}
+  through:
+    routing_strategy: route_bundle
+    settings: {cross_section: strip, start_straight_length: 10}
+    links: {"demux,o2": "through,o2"}
 ports:
-  o1: demux,o1
-  o2: demux,o2
+  o1: input,o1
+  o2: through,o1

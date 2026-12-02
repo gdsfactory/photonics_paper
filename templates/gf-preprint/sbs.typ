@@ -15,8 +15,9 @@
 //                 the caption is placed there (an image may shrink a little).
 //   equal         Otherwise both columns get the same height and the caption
 //                 spans the full width below the figure.
-//   stacked       Very wide layouts that would be tiny next to the code are
-//                 placed below the code, both spanning the text width.
+//   stacked       Very wide layouts that would be tiny next to the code, and
+//                 images marked "wide", are placed below the code, both
+//                 spanning the text width.
 //
 // A cell with several image outputs stacks them in the output column as
 // panels b, c, ...
@@ -293,7 +294,9 @@
       }))
     }
     let p = parts.first()
-    if parts.len() == 1 and p.framed and out-h < min-beside * code-h {
+    // very wide layouts, and images marked "wide", go below the code
+    let wide = p.meta.at("wide", default: false)
+    if parts.len() == 1 and (wide or p.framed and out-h < min-beside * code-h) {
       let w = _fit(p, total - 2 * p.inset, max-stacked-height)
       stack-panel = _panel(_image(p.source, w, p.meta), auto, auto, letter: "b", ..p.style)
     }
@@ -341,10 +344,44 @@
   equal(calc.max(code-h, shrink * out-h))
 })
 
+// A single output panel (code hidden) at its natural width, the caption beside it.
+#let _beside(output, args) = layout(size => {
+  let w = measure(output).width + 2 * panel-inset
+  let named = args.named
+  named.insert("caption", none)
+  let body = grid(columns: (w, size.width - w - gutter), column-gutter: gutter,
+    _panel(align(left + top, output), w, auto, inset: panel-inset, stroke: panel-stroke),
+    _manual-caption(args))
+  _subpar.grid(figure(body, caption: []), args.labels.at(0), columns: (size.width,),
+    show-sub-caption: (num, it) => none, ..named)
+})
+
+// An empty code panel (option hide-code of the side-by-side directive).
+#let _is-empty(body) = {
+  if type(body) != content { return false }
+  if body == [] or repr(body.func()) == "space" { return true }
+  if body.func() == raw { return body.text.trim() == "" }
+  body.has("children") and body.children.all(k => k.func() in (parbreak, linebreak) or repr(k.func()) == "space")
+}
+
 #let grid(..args) = {
   let pos = args.pos()
   let figs = pos.filter(_is-figure)
   let labels = pos.filter(x => type(x) == label)
+  if figs.len() == 2 and labels.len() == 2 and _is-empty(_strip(figs.at(0).body)) {
+    figs = figs.slice(1)
+    labels = labels.slice(1)
+  }
+  if figs.len() == 1 and labels.len() == 1 and not _is-image(_strip(figs.at(0).body)) {
+    let named = args.named()
+    let _ = named.remove("columns", default: none)
+    let body = _beside(_strip(figs.at(0).body), (labels: labels, named: named))
+    return context if _float.get() {
+      place(auto, float: true, clearance: 1.5em, body)
+    } else {
+      block(above: 1.5em, below: 1.5em, body)
+    }
+  }
   if figs.len() in (2, 3) and labels.len() == figs.len() {
     let code = _strip(figs.at(0).body)
     if type(code) == content and code.func() == block { code = _strip(code.body) }

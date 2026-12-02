@@ -44,6 +44,10 @@ const plugin = {
         extra: {
           type: String,
           doc: 'Cell whose output is shown as a further panel below the output'
+        },
+        'hide-code': {
+          type: Boolean,
+          doc: 'Show only the output, with the caption beside it'
         }
       },
       body: {
@@ -120,6 +124,12 @@ const plugin = {
           }
         ];
         
+        // Output only: empty the code panel (a figure with a single
+        // subfigure would not be exported through subpar.grid)
+        if (data.options?.['hide-code']) {
+          outerChildren[0].children = [{ type: 'code', value: '' }];
+        }
+
         // Optional further output panel (output of another cell)
         if (data.options?.extra) {
           outerChildren.push({

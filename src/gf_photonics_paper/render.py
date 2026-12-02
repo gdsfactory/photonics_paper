@@ -50,6 +50,9 @@ class RenderSettings:
     show_scale_bar: bool = True
     font_size: float = 6.5
     """Font size in points *as printed* (the image is sized to its print width)."""
+    rotate: dict[str, float] = field(default_factory=dict)
+    """PCell function name -> angle (degrees). Long, flat cells are drawn rotated so that
+    they fit next to their code instead of below it."""
 
 
 settings = RenderSettings()
@@ -135,6 +138,13 @@ def _print_width(aspect: float) -> float:
 def draw(component: gf.Component, ax: Any | None = None, **overrides: Any) -> Any:
     """Draw ``component`` into a matplotlib axes and return the figure."""
     s = RenderSettings(**{**settings.__dict__, **overrides})
+    angle = s.rotate.get(component.function_name or component.name)
+    if angle:
+        rotated = gf.Component()
+        ref = rotated.add_ref(component)
+        ref.rotate(angle)
+        rotated.add_ports(ref.ports)
+        component = rotated
     styles = _layer_styles(gf.get_active_pdk().name)
     dbu = component.kcl.dbu
 
@@ -286,7 +296,7 @@ class _Overlay:
 
 
 def figure_to_png(fig: Any, kind: str = "layout", pad_inches: float = 0.02,
-                  typeset: bool = True) -> bytes:
+                  typeset: bool = True, wide: bool = False) -> bytes:
     """Save a matplotlib figure as a tightly cropped PNG with paper metadata.
 
     The PNG gets a ``gfmeta`` text chunk (JSON) with the figure ``kind``
@@ -301,6 +311,8 @@ def figure_to_png(fig: Any, kind: str = "layout", pad_inches: float = 0.02,
     renderer = canvas.get_renderer()
     tight = fig.get_tightbbox(renderer).padded(pad_inches)  # including the annotations
     meta: dict[str, Any] = {"kind": kind}
+    if wide:  # the template places the image below the code, at full width
+        meta["wide"] = True
     overlay = getattr(fig, "_gf_overlay", None)
     hidden = []
     if typeset and overlay is not None:
@@ -348,6 +360,40 @@ def show(component: gf.Component, **overrides: Any) -> PNG:
     """Return a displayable image of ``component``."""
     fig = draw(component, **overrides)
     return PNG(figure_to_png(fig, typeset=True), figure_to_png(fig, typeset=False))
+
+
+def show_zoom(component: gf.Component, center: tuple[float, float], size: float,
+              inset: float = 0.22, width: float = 3.0) -> PNG:
+    """Show ``component`` with a magnified square of ``size`` around ``center``.
+
+    The magnified view is an inset in the top left corner, a fraction ``inset``
+    of the image width wide, and is connected to the marked square. The image
+    is sized to its print width (``width`` in inches), so the labels need not
+    be typeset by the template.
+    """
+    x, y = center
+    box = kdb.DBox(x - size / 2, y - size / 2, x + size / 2, y + size / 2)
+    detail = gf.Component()
+    layout = component.kcl.layout
+    region = kdb.Region(box.to_itype(component.kcl.dbu))
+    for index in layout.layer_indexes():
+        shapes = kdb.Region(component.kdb_cell.begin_shapes_rec(index)) & region
+        if not shapes.is_empty():
+            detail.kdb_cell.shapes(index).insert(shapes)
+
+    fig = draw(component, size=width, show_ports=False)
+    ax = fig.axes[0]
+    w_in, h_in = fig.get_size_inches()
+    h = inset * w_in / h_in  # square inset, as a fraction of the height
+    axins = ax.inset_axes((0, 1 - h, inset, h), zorder=50_000)  # above the layout
+    draw(detail, ax=axins, show_ports=False, show_scale_bar=False, margin=0)
+    axins.set_axis_on()
+    axins.set_xticks([])
+    axins.set_yticks([])
+    for spine in axins.spines.values():
+        spine.set_linewidth(0.6)
+    ax.indicate_inset_zoom(axins, edgecolor="black", linewidth=0.6, alpha=1)
+    return PNG(figure_to_png(fig, kind="layout", typeset=False))
 
 
 def use_paper_display(**overrides: Any) -> None:
