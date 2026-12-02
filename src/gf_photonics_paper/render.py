@@ -41,7 +41,7 @@ class RenderSettings:
     """Number of pixels along the image width."""
     margin: float = 0.03
     """Relative empty margin around the layout bounding box."""
-    max_aspect: float = 3.2
+    max_aspect: float = 4.5
     """Very elongated layouts are padded so they don't become slivers."""
     alpha: float = 0.55
     show_ports: bool = True
@@ -53,6 +53,8 @@ class RenderSettings:
     rotate: dict[str, float] = field(default_factory=dict)
     """PCell function name -> angle (degrees). Long, flat cells are drawn rotated so that
     they fit next to their code instead of below it."""
+    wide: tuple[str, ...] = ()
+    """PCell function names whose layouts are placed below their code, at full width."""
 
 
 settings = RenderSettings()
@@ -77,6 +79,9 @@ def _layer_styles(pdk_name: str) -> dict[tuple[int, int], tuple[Any, Any, int, b
         key = tuple(gf.get_layer_tuple(view.layer))
         hollow = str(view.hatch_pattern) == "hollow"
         styles[key] = (None if hollow else fill, edge, z, bool(view.visible))
+    # error markers: yellow with a black outline, on top (high contrast on any layer)
+    marker = tuple(gf.get_layer_tuple("DRC_MARKER"))
+    styles[marker] = ((0.95, 0.72, 0.0), (0.0, 0.0, 0.0), 10_000, True)
     return styles
 
 
@@ -121,24 +126,26 @@ def _format_length(length: float) -> str:
     return f"{length:g} µm"
 
 
-def _print_width(aspect: float) -> float:
+def _print_width(aspect: float, wide: bool = False) -> float:
     """Estimate how wide (in inches) the image will be printed in the paper.
 
-    The Typst template (templates/gf-preprint/sbs.typ) shows images either next
-    to their code (about 3 inches wide, at most about 3.3 inches tall) or, if
-    they are very wide, below the code (full text width of 6.5 inches, at most
-    5.5 cm tall). Sizing the figure to its print width keeps port labels and
-    scale bars at the same printed font size in every figure.
+    The Typst template (templates/gf-preprint/sbs.typ) shows images next to
+    their code (about 3 inches wide, at most about 3.3 inches tall) or, if
+    marked ``wide``, below the code (full text width of 6.5 inches, at most
+    6.5 cm tall). Sizing the figure to its print width keeps line widths the
+    same in every figure.
     """
-    if aspect >= 1.9:
-        return min(6.4, 2.1 * aspect)
+    if wide:
+        return min(6.4, 2.5 * aspect)
     return min(3.0, 3.3 * aspect)
 
 
 def draw(component: gf.Component, ax: Any | None = None, **overrides: Any) -> Any:
     """Draw ``component`` into a matplotlib axes and return the figure."""
     s = RenderSettings(**{**settings.__dict__, **overrides})
-    angle = s.rotate.get(component.function_name or component.name)
+    name = component.function_name or component.name
+    angle = s.rotate.get(name)
+    wide = name in s.wide
     if angle:
         rotated = gf.Component()
         ref = rotated.add_ref(component)
@@ -155,7 +162,7 @@ def draw(component: gf.Component, ax: Any | None = None, **overrides: Any) -> An
     x0, x1, y0, y1 = x0 - pad, x1 + pad, y0 - pad, y1 + pad
     strip = 0.0
     if s.show_scale_bar:  # leave about 16 pt (printed) below the layout for the bar
-        width_in = s.size or _print_width((x1 - x0) / (y1 - y0))
+        width_in = s.size or _print_width((x1 - x0) / (y1 - y0), wide)
         strip = 16 * (x1 - x0) / (72 * width_in)
         y0 -= strip
     w, h = x1 - x0, y1 - y0
@@ -172,7 +179,7 @@ def draw(component: gf.Component, ax: Any | None = None, **overrides: Any) -> An
     crop = (x0, y0 + strip, x1, y1)
 
     if ax is None:
-        width = s.size or _print_width(w / h)
+        width = s.size or _print_width(w / h, wide)
         fig = Figure(figsize=(width, width * h / w), dpi=s.pixels / width)
         ax = fig.add_axes((0, 0, 1, 1))
     else:
@@ -203,7 +210,7 @@ def draw(component: gf.Component, ax: Any | None = None, **overrides: Any) -> An
         ax.add_patch(
             PathPatch(path, facecolor="none" if fill is None else (*mcolors.to_rgb(fill), s.alpha),
                       edgecolor=edge,
-                      linewidth=0.45, zorder=z)
+                      linewidth=0.6, zorder=z)
         )
 
     # Port arrows, port names and the scale bar are drawn here for the notebook
@@ -211,6 +218,7 @@ def draw(component: gf.Component, ax: Any | None = None, **overrides: Any) -> An
     # template at a fixed size instead (see figure_to_png).
     overlay = _Overlay(ax, crop)
     fig._gf_overlay = overlay  # type: ignore[attr-defined]
+    fig._gf_wide = wide  # type: ignore[attr-defined]
 
     span = max(w, h)
     centers = [p.center for p in component.ports]
@@ -311,7 +319,7 @@ def figure_to_png(fig: Any, kind: str = "layout", pad_inches: float = 0.02,
     renderer = canvas.get_renderer()
     tight = fig.get_tightbbox(renderer).padded(pad_inches)  # including the annotations
     meta: dict[str, Any] = {"kind": kind}
-    if wide:  # the template places the image below the code, at full width
+    if wide or getattr(fig, "_gf_wide", False):  # placed below the code, full width
         meta["wide"] = True
     overlay = getattr(fig, "_gf_overlay", None)
     hidden = []
@@ -323,12 +331,21 @@ def figure_to_png(fig: Any, kind: str = "layout", pad_inches: float = 0.02,
         a.set_visible(False)
     buf = io.BytesIO()
     try:
-        fig.savefig(buf, format="png", dpi=fig.dpi, facecolor="white", bbox_inches=tight,
-                    metadata={"gfmeta": json.dumps(meta)})
+        fig.savefig(buf, format="png", dpi=fig.dpi, facecolor="white", bbox_inches=tight)
     finally:
         for a in hidden:
             a.set_visible(True)
-    return buf.getvalue()
+    # opaque RGB: an (unused) alpha channel shows as a grey tint in some PDF viewers
+    from PIL import Image, PngImagePlugin
+
+    info = PngImagePlugin.PngInfo()
+    info.add_text("gfmeta", json.dumps(meta))
+    out = io.BytesIO()
+    buf.seek(0)
+    img = Image.open(buf)
+    img.convert("RGB").save(out, format="PNG", pnginfo=info, optimize=True,
+                            dpi=img.info.get("dpi", (fig.dpi, fig.dpi)))
+    return out.getvalue()
 
 
 def to_png(component: gf.Component, typeset: bool = True, **overrides: Any) -> bytes:

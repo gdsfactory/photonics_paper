@@ -9,7 +9,7 @@ description = "A pedagogical introduction to photonic chip design with GDSFactor
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "gdsfactory==9.51.0",
+    "gdsfactory==10.0.0rc1",
     "ipykernel>=6.29.5",
     "jupyter-server>=2.15.0",
     "jupytext>=1.17.0",

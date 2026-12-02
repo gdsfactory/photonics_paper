@@ -16,7 +16,6 @@ from typing import Any
 import matplotlib
 import numpy as np
 from matplotlib.figure import Figure
-from mpl_toolkits.axes_grid1 import make_axes_locatable
 
 from .render import PNG, figure_to_png
 
@@ -24,8 +23,12 @@ __all__ = ["plot_eye", "plot_field", "plot_mode", "plot_spectra"]
 
 FIGSIZE = (2.3, 1.7)  # inches, the printed size next to code (never enlarged)
 DPI = 400
-STYLE = {"font.size": 7, "axes.titlesize": 7, "axes.labelsize": 7,
-         "xtick.labelsize": 6.5, "ytick.labelsize": 6.5, "legend.fontsize": 6.5}
+# Okabe-Ito colours (colour-blind safe): blue, orange, green, pink, black, ...
+OKABE_ITO = ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#000000", "#D55E00", "#56B4E9"]
+STYLE = {"font.family": ["Noto Sans", "DejaVu Sans"], "font.size": 7, "axes.titlesize": 7,
+         "axes.labelsize": 7, "xtick.labelsize": 7, "ytick.labelsize": 7, "legend.fontsize": 7,
+         "axes.linewidth": 0.6, "lines.linewidth": 1.1, "grid.color": "#DDDDDD",
+         "grid.linewidth": 0.5, "axes.prop_cycle": matplotlib.cycler(color=OKABE_ITO)}
 
 
 def _styled(fn: Callable[..., PNG]) -> Callable[..., PNG]:
@@ -42,7 +45,7 @@ def _styled(fn: Callable[..., PNG]) -> Callable[..., PNG]:
 def _figure(size: tuple[float, float] = FIGSIZE) -> tuple[Figure, Any]:
     fig = Figure(figsize=size, dpi=DPI, layout="constrained")
     ax = fig.add_subplot()
-    ax.grid(True, alpha=0.3)
+    ax.grid(True)
     return fig, ax
 
 
@@ -52,7 +55,8 @@ def _done(fig: Figure) -> PNG:
 
 def _colorbar(fig: Figure, ax: Any, mappable: Any, label: str) -> None:
     """Colour bar with exactly the height of the axes."""
-    cax = make_axes_locatable(ax).append_axes("right", size="4%", pad=0.06)
+    # an inset (in axes coordinates) keeps its place when savefig crops the figure
+    cax = ax.inset_axes((1.04, 0, 0.04, 1))
     fig.colorbar(mappable, cax=cax, label=label)
 
 
@@ -110,7 +114,7 @@ def plot_spectra(wl: Any, curves: Mapping[str, Any], *, db: bool = False,
     for label, y in curves.items():
         y = np.asarray(y)
         y = 10 * np.log10(np.maximum(y, 1e-12)) if db else y
-        ax.plot(x, y, "k:" if label == "target" else "-", label=label, lw=1)
+        ax.plot(x, y, "k:" if label == "target" else "-", label=label)
     ax.set(xlabel="detuning (nm)" if detuning else "wavelength (nm)",
            ylabel="transmission (dB)" if db else "transmission")
     if db:
@@ -143,6 +147,13 @@ def plot_eye(v: Any, samples_per_ui: int, *, skip_ui: int = 16) -> PNG:
     fig, ax = _figure()
     t = np.arange(n) / samples_per_ui
     ax.plot(t, traces.T, color="C0", alpha=0.12, lw=0.8)
-    ax.set(xlabel="time (UI)", ylabel="received voltage (mV)",
-           title=f"eye height {opening(traces):.1f} mV")
+    # eye height: arrow between the inner edges of the two levels at the centre
+    mid = traces[:, samples_per_ui]
+    thr = 0.5 * (mid.min() + mid.max())
+    lo, hi = mid[mid <= thr].max(), mid[mid > thr].min()
+    ax.annotate("", (1, lo), (1, hi), arrowprops=dict(arrowstyle="<->", lw=0.8, color="black",
+                                                       shrinkA=0, shrinkB=0))
+    ax.text(1.04, 0.5 * (lo + hi), f"{hi - lo:.1f} mV", va="center", ha="left",
+            bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.85))
+    ax.set(xlabel="time (UI)", ylabel="received voltage (mV)")
     return _done(fig)

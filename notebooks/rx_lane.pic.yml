@@ -10,7 +10,7 @@ instances:
   gsg4: {component: gsg_pads}
   input: {component: straight}
   through: {component: straight}
-connections:  # photodiodes on the drops, pads on the contacts
+connections:  # photodiodes on drops, pads on contacts
   pd1,o1: demux,d1
   pd2,o1: demux,d2
   pd3,o1: demux,d3
@@ -20,17 +20,19 @@ connections:  # photodiodes on the drops, pads on the contacts
   gsg3,e1: pd3,top
   gsg4,e1: pd4,top
 placements:
-  # optical ports at the bottom east, level with the transmitter
+  # bottom east, level with the transmitter ports
   input: {port: o1, x: 595, y: -462.788, rotation: 90}
   through: {port: o1, x: 605, y: -462.788, rotation: 90}
 routes:
-  input:  # around the CROW and below the filter to the east
+  input:  # around the CROW, below the filter, east
     routing_strategy: route_bundle
-    settings: {cross_section: strip, start_straight_length: 10}
+    settings: {cross_section: strip,
+               start_straight_length: 10}
     links: {"demux,o1": "input,o2"}
   through:
     routing_strategy: route_bundle
-    settings: {cross_section: strip, start_straight_length: 10}
+    settings: {cross_section: strip,
+               start_straight_length: 10}
     links: {"demux,o2": "through,o2"}
 ports:
   o1: input,o1

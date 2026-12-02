@@ -46,7 +46,9 @@ from gf_photonics_paper import use_paper_display  # noqa: E402
 
 jax.config.update("jax_enable_x64", True)  # needed by circulax
 kf.config.logfilter.level = "CRITICAL"  # keep the output clean
-use_paper_display(rotate={"mzm": 90})  # draw the long MZM upright
+# draw the long MZM and demultiplexer upright, the chip below its code
+use_paper_display(rotate={"mzm": 90},
+                  wide=("transceiver_chip",))
 
 # %% [markdown]
 # ## 1. Mask layout
@@ -63,8 +65,7 @@ PDK.activate()  # the generic process design kit
 # strip width, slot width, slot gap, length in µm
 w_I, w_II, g, L = 0.5, 0.8, 0.1, 3.0
 
-# an empty component (a GDS cell with extras)
-c = gf.Component()
+c = gf.Component()  # an empty cell
 c.add_polygon(
     [(0, 0), (L, 0), (L, (w_II - g) / 2), (0, w_I)],
     layer="WG",  # layer name defined by the PDK
@@ -76,34 +77,35 @@ c  # render the layout inline
 
 # %%
 #| label: case-reuse
-# instantiate a parametric cell from the library
+# upper rail: a taper from the component library,
+# its narrow end a gap g above the strip
 offset = 0.75 * w_II + 0.25 * g
-taper = gf.components.taper(
-    length=L,
-    width1=2 * (offset - g - w_I),
-    width2=(w_II - g) / 2,
-)
+taper = gf.components.taper(length=L,
+    width1=2 * (offset - g - w_I), width2=(w_II - g) / 2)
 ref = c << taper  # add a *reference* to c
 ref.movey(offset)  # references can be transformed
-c
 
 # %% [markdown]
 # ### 1.3 Cross-sections
 
 # %%
 #| label: case-xs
-w_rail = (w_II - g) / 2  # width of a single rail
-xs_slot = gf.CrossSection(sections=(
-    # hidden core section: defines the ports
-    gf.Section(width=w_II, layer="WG", hidden=True,
-               port_names=("o1", "o2")),
-    # the two silicon rails left and right of the slot
-    gf.Section(width=w_rail, layer="WG",
-               offset=+(w_rail + g) / 2),
-    gf.Section(width=w_rail, layer="WG",
-               offset=-(w_rail + g) / 2),
-))
+from gdsfactory.cross_section import Section
 
+def slot(width: float = 0.8, gap: float = 0.1,
+         sections: tuple = ()) -> gf.CrossSection:
+    """Slot waveguide: two rails around a gap."""
+    w, s = width / 2, gap / 2
+    # strips: (layer, min, max), lateral bounds in µm
+    return gf.cross_section.cross_section(
+        width=None, sections=(
+        # hidden core strip: defines the ports
+        Section("WG", -w, w, hidden=True,
+                port_names=("o1", "o2")),
+        ("WG", -w, -s), ("WG", s, w),  # the rails
+        *sections))
+
+xs_slot = slot()
 # extrude a path (straight + Euler bend) along it
 path = gf.path.straight(2) + gf.path.euler(radius=3)
 gf.path.extrude(path, cross_section=xs_slot)
@@ -149,100 +151,101 @@ strip_to_slot().pprint_ports()
 
 # %%
 #| label: case-connect
+from functools import partial
+
 # slot + thin silicon slabs below the rails, reaching
-# outwards below the electrodes (the slot stays open)
-xs_pm = xs_slot.append_sections(sections=tuple(
-    gf.Section(width=5.1, offset=s * (w_II / 4 + 2.55),
-               layer="SLAB90") for s in (-1, 1)))
+# outwards below the electrodes (the slot stays open);
+# a factory: built anew in whichever PDK is active
+xs_pm = partial(slot, sections=(("SLAB90", -5.3, -0.2),
+                                ("SLAB90", 0.2, 5.3)))
 
 @gf.cell
 def eo_phase_shifter(length: float = 100.0,
                      cross_section=xs_pm) -> gf.Component:
     c = gf.Component()
-    slot = c << gf.components.straight(
+    wg = c << gf.components.straight(
         length=length, cross_section=cross_section)
-    s2s_in = c << strip_to_slot()
-    s2s_out = c << strip_to_slot()
-    # move & rotate references until ports meet
-    s2s_in.connect("o2", slot.ports["o1"])
-    s2s_out.connect("o2", slot.ports["o2"])
-    # expose the outer ports of the converters
-    c.add_port("o1", port=s2s_in.ports["o1"])
-    c.add_port("o2", port=s2s_out.ports["o1"])
+    for port in ("o1", "o2"):  # a converter at each end
+        s2s = c << strip_to_slot()
+        # move & rotate s2s until the two ports meet
+        s2s.connect("o2", wg.ports[port])
+        c.add_port(port, port=s2s.ports["o1"])  # expose
     return c
 
 eo_phase_shifter(length=10)
 
 # %% [markdown]
 # ### 1.6 Hierarchy: a Mach-Zehnder modulator
+# Two helpers for the electrodes: a coplanar ground-signal-ground (GSG) line on
+# metal 3 as a cross-section of three strips (`taper_cross_section` interpolates
+# between two such cross-sections strip by strip), and a straight line with rows
+# of via stacks (`gf.path.along_path`) 1.6 µm inside the inner edges of signal
+# and grounds, which connect the metal to the silicon slabs below.
+
+# %%
+def gsg(w_s: float, gap: float, w_g: float) -> gf.CrossSection:
+    """Coplanar ground-signal-ground line on metal 3."""
+    o = w_s / 2 + gap  # inner edge of the grounds
+    return gf.cross_section.cross_section(
+        width=w_s, layer="M3",  # signal: carries the ports
+        port_names=("e1", "e2"), port_types="electrical",
+        sections=(("M3", -o - w_g, -o), ("M3", o, o + w_g)))
+
+
+@gf.cell
+def gsg_line(xs: gf.CrossSection, length: float,
+             inset: float = 1.6) -> gf.Component:
+    """Straight GSG line with via stacks along its inner edges."""
+    c = gf.Component()
+    line = c << gf.components.straight(length, cross_section=xs)
+    via = gf.components.via_stack_slab_m3(size=(3, 3))
+    row = gf.path.along_path(gf.path.straight(length), via,
+                             spacing=5, padding=2.5)
+    signal, _, ground = xs.get_sections()  # absolute bounds
+    for y in (signal.section_max - inset, ground.section_min + inset):
+        for s in (-1, 1):
+            c.add_ref(row).movey(s * y)
+    c.add_ports(line.ports)
+    return c
+
 
 # %%
 #| label: case-mzm
-import numpy as np
-
-def gsg(w_s, gap, w_g, **kw) -> gf.CrossSection:
-    """Coplanar ground-signal-ground line on metal 3."""
-    o = (w_s + w_g) / 2 + gap  # offset of the grounds
-    return gf.CrossSection(sections=(  # names: for tapers
-        gf.Section(width=w_s, layer="M3", name="s",
-                   port_names=("e1", "e2"),
-                   port_types=("electrical",) * 2),
-        gf.Section(width=w_g, offset=+o, layer="M3", name="g1"),
-        gf.Section(width=w_g, offset=-o, layer="M3", name="g2"),
-    ), **kw)
-
 @gf.cell
 def mzm(length: float = 300, gap: float = 4,
-        w_gnd: float = 20, offset: float = 0) -> gf.Component:
+        offset: float = 0, feed: float = 240):
     c = gf.Component()
-    # generic MZI, with our phase shifter in both arms
+    ps = eo_phase_shifter(length)  # in both arms of a MZI
     mzi = c << gf.components.mzi(
-        delta_length=0, length_x=length, length_y=0,
-        straight_x_top=eo_phase_shifter,
-        straight_x_bot=eo_phase_shifter,
-        cross_section_x_top=xs_pm,
-        cross_section_x_bot=xs_pm,
+        delta_length=0, length_y=0, length_x=None,
+        straight_x_top=ps, straight_x_bot=ps,
         add_optical_ports_arms=True,
         auto_rename_ports=False)
-    y = mzi.ports["top_o1"].y - mzi.ports["in_o1"].y
-
-    # GSG electrodes along the arms, with via stacks
-    # down to the slabs along the path
-    via = gf.components.via_stack_slab_m3(size=(3, 3))
-    vias = tuple(gf.ComponentAlongPath(component=via,
-        spacing=5, padding=2.5,  # vias inside the path
-        offset=s * (y + d * (gap / 2 + 1.6)))
-        for s in (-1, 1) for d in (-1, 1))
-    xs = gsg(2 * y - gap, gap, w_gnd)
-    line = c << gf.components.straight(length,
-        cross_section=xs.copy(components_along_path=vias))
-    line.center = (mzi.x, mzi.ports["in_o1"].y)
-
-    # feed beyond the output: a taper into GSG probe pads
-    # at 100 µm pitch, sheared sideways by `offset`
-    xs_pad = gsg(80, 20, 80)
-    taper = gf.components.taper_cross_section(
-        xs, xs_pad, length=300, npoints=101)
-    shift = lambda x: offset / 2 * (1 - np.cos(np.pi * x / 300))
-    sheared = gf.Component()
-    for layer, polygons in taper.get_polygons_points(
-            by="tuple").items():
-        for pts in polygons:
-            sheared.add_polygon([(x, y + shift(x))
-                                 for x, y in pts], layer=layer)
-    sheared.add_ports(taper.ports)
-    sheared.ports["e2"].center = (300, offset)
-    feed = c << sheared
-    pads = c << gf.components.straight(
-        80, cross_section=xs_pad)
-    feed.connect("e1", line.ports["e2"])
-    pads.connect("e1", feed.ports["e2"])
-
     c.add_port("o1", port=mzi.ports["in_o1"])
     c.add_port("o2", port=mzi.ports["ou_o1"])
+
+    # GSG line, signal between the arms, with via stacks
+    y = mzi.ports["top_o1"].y - mzi.ports["in_o1"].y
+    xs = gsg(2 * y - gap, gap, 20)
+    line = c << gsg_line(xs, length)
+    line.center = (mzi.x, mzi.ports["in_o1"].y)
+
+    # feed: S-bend by offset, taper, GSG probe pads
+    pad = gsg(80, 20, 80)
+    port = line.ports["e2"]
+    for part in (
+        gf.components.bend_s(size=(feed, offset),
+                             cross_section=xs),
+        gf.components.taper_cross_section(
+            xs, pad, length=60),
+        gf.components.straight(80, cross_section=pad),
+    ):
+        ref = c << part
+        ref.connect("e1", port)
+        port = ref.ports["e2"]
     return c
 
-mzm()
+mzm(feed=40)  # short feed, for print
 
 # %% [markdown]
 # ### 1.7 Routing
@@ -253,8 +256,8 @@ mzm()
 #| label: case-demux
 @gf.cell
 def ring_bank(lengths: tuple = (1, 1.06, 1.12, 1.18),
-              gap: float = 0.2,
-              pitch: float = 40) -> gf.Component:
+              gap: float = 0.2, pitch: float = 40,
+              first: int = 1) -> gf.Component:
     """Bus waveguide with one add-drop ring per length."""
     c = gf.Component()
     previous = c << gf.components.straight(10)
@@ -266,7 +269,7 @@ def ring_bank(lengths: tuple = (1, 1.06, 1.12, 1.18),
         ring.x = 30 + i * pitch
         bend = c << gf.components.bend_euler()
         bend.connect("o1", ring.ports["o3"], mirror=True)
-        c.add_port(f"d{i + 1}", port=bend.ports["o2"])
+        c.add_port(f"d{first + i}", port=bend.ports["o2"])
         # waveguide from the previous ring to this one
         gf.routing.route_single(
             c, previous.ports["o2"], ring.ports["o1"],
@@ -283,14 +286,12 @@ ring_bank()
 
 # %%
 #| label: case-demux2
-from functools import partial
-
 def crow(gaps=(0.123, 0.153)) -> gf.Component:
     """Three racetracks of 90.87 µm circumference: FSR of
     4 channels, pass band between channels 1 and 2."""
     cs = [partial(gf.components.coupler_straight,
                   length=23.443, gap=g)
-          for g in (gaps[0], gaps[1], gaps[1], gaps[0])]
+          for g in gaps + gaps[::-1]]  # symmetric
     return gf.components.ring_crow_couplers(
         radius=(7, 7, 7), couplers=tuple(cs))
 
@@ -302,17 +303,19 @@ def wdm_demux(n: int = 4, dl: float = 0.06,
     c = gf.Component()
     band = c << crow()
     lx = tuple(1 + i * dl for i in range(n))
-    lo = c << ring_bank(lx[:n // 2], gap, pitch)
-    hi = c << ring_bank(lx[n // 2:], gap, pitch)
+    k = n // 2  # channels per band
+    lo = c << ring_bank(lx[:k], gap, pitch)
+    hi = c << ring_bank(lx[k:], gap, pitch, first=k + 1)
     lo.mirror_x()  # light runs west
-    # bank buses level with the CROW drop port, drops at
-    # one pitch, but inputs at least 30 µm beside the CROW
-    for bank in (lo, hi):
-        bank.movey(band.ports["o3"].y - bank.ports["o1"].y)
+    # buses level with the CROW drop port, drops at one
+    # pitch, but inputs at least 30 µm beside the CROW
+    for b in (lo, hi):
+        b.movey(band.ports["o3"].y - b.ports["o1"].y)
     lo.movex(min(band.x - pitch / 2 - lo.ports["d1"].x,
                  band.xmin - 30 - lo.ports["o1"].x))
-    hi.movex(max(band.x + pitch / 2 - hi.ports["d1"].x,
-                 band.xmax + 30 - hi.ports["o1"].x))
+    hi.movex(max(
+        band.x + pitch / 2 - hi.ports[f"d{k + 1}"].x,
+        band.xmax + 30 - hi.ports["o1"].x))
     route = partial(gf.routing.route_single, c,
                     cross_section="strip")
     route(band.ports["o3"], lo.ports["o1"])  # straight
@@ -320,13 +323,11 @@ def wdm_demux(n: int = 4, dl: float = 0.06,
         {"x": band.xmax + 10}, {"y": hi.ports["o1"].y}])
     c.add_port("o1", port=band.ports["o1"])
     c.add_port("o2", port=hi.ports["o2"])
-    for i in range(n // 2):
-        c.add_port(f"d{i + 1}", port=lo.ports[f"d{i + 1}"])
-        c.add_port(f"d{i + n // 2 + 1}",
-                   port=hi.ports[f"d{i + 1}"])
+    for b in (lo, hi):  # drop ports d1 ... dn
+        c.add_ports(b.ports.filter(regex="d"))
     return c
 
-wdm_demux(pitch=150)  # compact, for print
+wdm_demux(pitch=80)  # compact, for print
 
 # %% [markdown]
 # The transmitter lane: four upright modulators at a compact pitch, whose
@@ -339,8 +340,9 @@ wdm_demux(pitch=150)  # compact, for print
 def tx_lane(n: int = 4, pitch: float = 150,
             pad_pitch: float = 350) -> gf.Component:
     c = gf.Component()
-    mods = [c << mzm(offset=((n - 1) / 2 - i)
-                     * (pad_pitch - pitch)) for i in range(n)]
+    fan = pad_pitch - pitch  # pads fan out from the MZMs
+    mods = [c << mzm(offset=((n - 1) / 2 - i) * fan)
+            for i in range(n)]
     for i, m in enumerate(mods):  # upright, side by side
         m.rotate(90)
         m.movex(i * pitch - m.ports["o1"].x)
@@ -361,7 +363,7 @@ def tx_lane(n: int = 4, pitch: float = 150,
     drops = sorted((demux.ports[f"d{i + 1}"]
         for i in range(n)), key=lambda p: -p.y)
     for k, (d, m) in enumerate(zip(drops, mods)):
-        s, t = 10 * k, 10 * (n - 1 - k)
+        s, t = 10 * k, 10 * (n - 1 - k)  # nesting
         gf.routing.route_single(c, d, m.ports["o1"],
             cross_section="strip", steps=[{"x": x_w - s},
             {"y": o1.y - 20 - s}, {"x": m.ports["o1"].x}])
@@ -387,13 +389,12 @@ tx_lane()
 #| label: case-yaml
 def gs(w: float, d: float) -> gf.CrossSection:
     """Signal line and one ground at distance d (east)."""
-    return gf.CrossSection(sections=(
-        gf.Section(width=w, layer="M3", name="s",
-                   port_names=("e1", "s2"),
-                   port_types=("electrical",) * 2),
-        gf.Section(width=w, offset=d, layer="M3", name="g",
-                   port_names=("e2", "g2"),
-                   port_types=("electrical",) * 2)))
+    return gf.cross_section.cross_section(
+        width=w, layer="M3", port_names=("e1", "s2"),
+        port_types="electrical", sections=(
+        Section("M3", d - w / 2, d + w / 2,
+                port_names=("e2", "g2"),
+                port_types="electrical"),))
 
 @gf.cell
 def gsg_pads(size: float = 80, pitch: float = 100,
@@ -433,29 +434,7 @@ import pathlib
 import tempfile
 
 workdir = pathlib.Path(tempfile.mkdtemp())  # scratch directory for GDS files
-
-
-@gf.cell
-def strip_to_slot_rev2(
-    w_I: float = 0.5, w_II: float = 0.8,
-    g: float = 0.1, L: float = 5.0,  # Rev. 2: L = 5 µm
-) -> gf.Component:
-    c = gf.Component()
-    c.add_polygon(
-        [(0, 0), (L, 0), (L, (w_II - g) / 2), (0, w_I)],
-        layer="WG",
-    )
-    offset = 0.75 * w_II + 0.25 * g
-    t = gf.components.taper(length=L,
-        width1=2 * (offset - g - w_I), width2=(w_II - g) / 2)
-    c.add_ref(t).movey(offset)
-    c.add_port("o1", center=(0, w_I / 2), width=w_I,
-               orientation=180, cross_section="strip")
-    c.add_port("o2", center=(L, w_II / 2), width=w_II,
-               orientation=0, cross_section=xs_slot)
-    return c
-
-
+strip_to_slot_rev2 = partial(strip_to_slot, L=5.0)  # Rev. 2: L = 5 µm
 strip_to_slot_rev1 = strip_to_slot
 
 # %% tags=["remove-stdout"]
@@ -471,14 +450,12 @@ run_gds = eo_phase_shifter(**short).write_gds(
     workdir / "run.gds")
 
 # compare: layout diff, then XOR of every layer
-result = gf.diff(ref_gds, run_gds,
-                 out_file=workdir / "diff.gds")
-assert result  # True: the layout has changed
-
-# old (top), new (middle) and their XOR (bottom)
-xor = gf.import_gds(workdir / "diff.gds", cellname="_xor")
-old, new = gf.import_gds(ref_gds), gf.import_gds(run_gds)
-gf.grid([xor, new, old], shape=(3, 1), spacing=(1, 1))
+assert gf.diff(ref_gds, run_gds,  # True: changed
+               out_file=workdir / "diff.gds")
+# show old (top), XOR (middle) and new (bottom)
+cells = [gf.import_gds(workdir / "diff.gds", cellname=n)
+         for n in ("_new", "_xor", "_old")]
+gf.grid(cells, shape=(3, 1), spacing=(1, 1))
 
 # %% [markdown]
 # Restore Rev. 1 for the rest of the notebook.
@@ -494,32 +471,24 @@ gf.clear_cache()
 # %%
 #| label: case-mode
 from femwell.maxwell.waveguide import compute_modes
-from femwell.mesh import mesh_from_OrderedDict
-from skfem import Basis, ElementTriP0
-from skfem.io.meshio import from_meshio
 import shapely
-from gf_photonics_paper import plot_mode, xs_to_polygons
+from gf_photonics_paper import (assign, fem_basis,
+                                plot_mode, xs_to_polygons)
 
 # lateral geometry from the cross-section,
 # heights and materials from the PDK layer stack
 shapes, material = xs_to_polygons(
     xs_pm, PDK.layer_stack, clad="polymer", xspan=12)
 t = PDK.layer_stack.layers["core"].thickness
-slot = {"slot": shapely.box(-g, 0, g, t)}  # own region
+gap = {"slot": shapely.box(-g, 0, g, t)}  # own region
 cores = {k: v for k, v in shapes.items() if "core" in k}
-shapes = cores | slot | shapes  # rails take precedence
+shapes = cores | gap | shapes  # rails take precedence
 material["slot"] = "polymer"
-mesh = from_meshio(mesh_from_OrderedDict(shapes,
-    {k: {"resolution": 0.01, "distance": 0.4}
-     for k in shapes if k.startswith("core")},
-    default_resolution_max=0.3))
 
-basis = Basis(mesh, ElementTriP0())
+basis = fem_basis(shapes, fine="core")  # mesh, FEM basis
 n = {"si": 3.48, "sio2": 1.44, "polymer": 1.7}
-eps = basis.zeros()
-for name in shapes:
-    dofs = basis.get_dofs(elements=name)
-    eps[dofs] = n[material[name]] ** 2
+eps = assign(basis, material,  # permittivity n²
+             {m: v**2 for m, v in n.items()})
 mode = compute_modes(basis, eps, wavelength=1.55,
                      num_modes=1)[0]
 # share of the mode in the slot, where the field is
@@ -539,13 +508,12 @@ print(f"n_eff = {mode.n_eff.real:.3f}, Γ_slot = {gamma:.3f}, "
 import jax.numpy as jnp
 import sax
 
+sax.set_port_naming_strategy("optical")  # o1, o2, ...
 L_bend = gf.components.bend_euler().info["length"]
 
 def straight(wl=1.55, length=10.0, **kw):
-    s = sax.models.straight(wl=wl, wl0=1.55, neff=2.44,
-                            ng=4.2, length=length)
-    return sax.rename_ports(s, {"in0": "o1",
-                                "out0": "o2"})
+    return sax.models.straight(wl=wl, neff=2.44, ng=4.2,
+                               length=length)
 
 def bend_euler(wl=1.55, **kw):
     return straight(wl, length=L_bend)
@@ -598,13 +566,13 @@ def drop(gap):  # drop-port spectrum vs. coupling gap
     return jnp.abs(S["o1", "o3"]) ** 2
 
 wl0 = wl[jnp.argmax(drop(0.2))]  # resonance
+# target: Lorentzian of 0.5 nm full width
 target = 1 / (1 + ((wl - wl0) / 0.25e-3) ** 2)
-@jax.jit
 def loss(x):  # mismatch to the target spectrum
     return jnp.mean((drop(x[0]) - target) ** 2)
 
-res = minimize(loss, x0=[0.2], bounds=[(0.1, 0.4)],
-               jac=jax.jit(jax.grad(loss)))
+res = minimize(jax.jit(jax.value_and_grad(loss)),
+               x0=[0.2], jac=True, bounds=[(0.1, 0.4)])
 gap = round(float(res.x[0]), 3)  # snap to the 1 nm grid
 
 plot_spectra(wl - wl0, {"gap = 0.200 µm": drop(0.2),
@@ -624,9 +592,9 @@ gf.components.ring_double(gap=gap, length_x=1)
 # over channels 1 and 2 and suppression of channels 3 and 4.
 
 # %%
-#| label: case-crow
 def coupler_straight(wl=1.55, gap=0.2, length=10.0, **kw):
-    kappa = 0.06 * jnp.exp(-(gap - 0.1) / 0.1)  # toy
+    """Directional coupler (toy model, like coupler_ring)."""
+    kappa = 0.06 * jnp.exp(-(gap - 0.1) / 0.1)
     k2 = jnp.sin(kappa * length) ** 2
     t, k = jnp.sqrt(1 - k2), 1j * jnp.sqrt(k2)
     p = straight(wl, length)["o1", "o2"]
@@ -634,12 +602,18 @@ def coupler_straight(wl=1.55, gap=0.2, length=10.0, **kw):
         ("o1", "o4"): t * p, ("o2", "o3"): t * p,
         ("o1", "o3"): k * p, ("o2", "o4"): k * p})
 
+
 def bend_circular(wl=1.55, radius=10.0, **kw):
     return straight(wl, length=jnp.pi * radius / 2)
 
+
+models |= dict(coupler_straight=coupler_straight,
+               bend_circular=bend_circular)
+
+# %%
+#| label: case-crow
 sim, _ = sax.circuit(crow((0.15, 0.3)).get_netlist(),
-    models={"coupler_straight": coupler_straight,
-            "bend_circular": bend_circular})
+                     models=models)
 wl0 = 1.55028  # band center, between channels 1 and 2
 wl = wl0 + jnp.linspace(-3.15e-3, 3.15e-3, 1261)  # 1 FSR
 dwl = (wl - wl0) * 1e3  # detuning in nm
@@ -655,22 +629,23 @@ def drop(x):  # bus couplers: instances 1 and 2
 # channels 1, 2 at ±0.79 nm pass, 3, 4 at ±2.36 nm
 # are blocked, each with a margin of ±0.3 nm
 inside, outside = abs(dwl) < 1.1, abs(dwl) > 2.05
-loss = jax.jit(lambda x: (
-    jnp.mean((1 - drop(x)) ** 2, where=inside)
-    + jnp.mean(drop(x) ** 2, where=outside)))
-res = minimize(loss, x0=[0.15, 0.3],
-               bounds=[(0.1, 0.5)] * 2,
-               jac=jax.jit(jax.grad(loss)))
+def loss(x):  # pass inside, block outside
+    return (jnp.mean((1 - drop(x)) ** 2, where=inside)
+            + jnp.mean(drop(x) ** 2, where=outside))
+
+res = minimize(jax.jit(jax.value_and_grad(loss)),
+               x0=[0.15, 0.3], jac=True,
+               bounds=[(0.1, 0.5)] * 2)
 gaps = [round(float(x), 3) for x in res.x]  # 1 nm grid
 
-spectra = {"initial gaps": drop([0.15, 0.3]),
-           "optimized gaps": drop(gaps)}
-layout = crow(gaps)  # layout with optimized gaps
-plot_spectra(wl - wl0, spectra, db=True, detuning=True)
+plot_spectra(wl - wl0, {"initial gaps": drop([0.15, 0.3]),
+    "optimized gaps": drop(gaps)}, db=True, detuning=True)
+
+# %% [markdown]
+# The optimized CROW, a layout from the same PCell:
 
 # %%
-#| label: case-crow-layout
-layout
+crow(gaps)
 
 # %%
 print("optimized gaps (µm):", gaps)
@@ -692,7 +667,7 @@ assert tuple(gaps) == crow.__defaults__[0], gaps
 
 # %%
 netlist = wdm_demux().get_netlist(recursive=True)
-demux_models = dict(models, bend_circular=bend_circular)
+demux_models = dict(models)
 for name in [k for k in netlist if k.startswith("coupler_straight")]:
     del netlist[name]
     demux_models[name] = coupler_straight
@@ -902,13 +877,12 @@ carrier = {"wavelength_nm": wl_ch, "neff": float(neff(wl_ch))}
 from gf_photonics_paper import plot_eye
 
 baud, spu = 50e9, 16  # symbol rate, samples per UI
+dt = 1 / (baud * spu)
 link = compile_circuit(link_netlist(baud), link_models,
                        is_complex=True)
-y0 = link.dc(params=carrier)  # operating point, t = 0
-ts = jnp.arange(144 * spu + 1) / (baud * spu)
-sol = link.transient(t0=0.0, t1=float(ts[-1]),
-    dt0=float(ts[1]) / 2, y0=y0, saveat=ts,
-    params=carrier, max_steps=40 * len(ts))
+ts = jnp.arange(144 * spu + 1) * dt  # 144 bits
+sol = link.transient(t0=0, t1=ts[-1], dt0=dt / 2,
+    saveat=ts, params=carrier, max_steps=40 * len(ts))
 v_rx = link.port(sol.ys, "rx").real * 1e3  # mV
 plot_eye(v_rx, samples_per_ui=spu)
 
@@ -917,37 +891,21 @@ plot_eye(v_rx, samples_per_ui=spu)
 
 # %%
 #| label: case-pdk
-def slot(width: float = 0.8, gap: float = 0.1):
-    """Slot waveguide cross-section factory."""
-    w_rail = (width - gap) / 2
-    return gf.CrossSection(sections=(
-        gf.Section(width=width, layer="WG", hidden=True,
-                   port_names=("o1", "o2")),
-        *[gf.Section(width=w_rail, layer="WG",
-                     offset=s * (w_rail + gap) / 2)
-          for s in (-1, 1)]))
-
+cells = (strip_to_slot, eo_phase_shifter, mzm,
+         wdm_demux, tx_lane, rx_lane)
 tx_pdk = gf.Pdk(
     name="transceiver",
     layers=PDK.layers,  # layer names <-> GDS numbers
     layer_stack=PDK.layer_stack,  # heights, materials
     layer_views=PDK.layer_views,  # colors, patterns
     cross_sections=PDK.cross_sections | {"slot": slot},
-    cells=PDK.cells | {"strip_to_slot": strip_to_slot,
-        "eo_phase_shifter": eo_phase_shifter, "mzm": mzm,
-        "wdm_demux": wdm_demux, "tx_lane": tx_lane,
-        "rx_lane": rx_lane},
+    cells=PDK.cells | {f.__name__: f for f in cells},
     models=models,  # compact models for SAX
 )
 tx_pdk.activate()
 # PDK content is now addressable by name, e.g.
 mod = gf.get_component("mzm", length=100)
 xs = gf.get_cross_section("slot", gap=0.12)
-# the layer stack: where each layer sits in 3D (µm)
-for name in ["core", "slab90", "metal3"]:
-    lvl = tx_pdk.layer_stack.layers[name]
-    print(f"{name:6} z={lvl.zmin:4.2f} "
-          f"t={lvl.thickness:4.2f} {lvl.material}")
 
 # %% [markdown]
 # ## 5. Verification
@@ -955,20 +913,15 @@ for name in ["core", "slab90", "metal3"]:
 
 # %%
 #| label: case-drc
-import klayout.db as kdb
-
 def drc(c, layer="WG", min_width=0.15, min_space=0.15):
     """Minimal width and spacing rules with KLayout."""
-    to_dbu = lambda x: round(x / c.kcl.dbu)
-    region = kdb.Region(
-        c.begin_shapes_rec(gf.get_layer(layer)))
-    errors = (region.width_check(to_dbu(min_width))
-              + region.space_check(to_dbu(min_space)))
-    # copy the layout and draw the error markers
-    marked = gf.Component()
-    marked << c
-    marked.shapes(gf.get_layer("DRC_MARKER")).insert(
-        errors.polygons(to_dbu(0.03)))
+    um = c.kcl.to_dbu  # µm -> integer database units
+    r = c.get_region(layer)  # all shapes, merged
+    errors = (r.width_check(um(min_width))
+              + r.space_check(um(min_space)))
+    marked = c.dup()  # copy, then draw the error markers
+    marked.add_polygon(errors.polygons(um(0.03)),
+                       layer="DRC_MARKER")
     return marked
 
 drc(strip_to_slot())
@@ -978,36 +931,7 @@ drc(strip_to_slot())
 
 # %%
 #| label: case-collisions
-from itertools import combinations
-
-def collisions(c, layer="WG", skip=()):
-    """Overlaps between the waveguides of different
-    instances, checked once in every cell below c."""
-    ly, li = c.kcl.layout, gf.get_layer(layer)
-    shapes = lambda ci: kdb.Region(
-        ly.cell(ci).begin_shapes_rec(li))
-    found = {}
-    for ci in (c.cell_index(), *c.kdb_cell.called_cells()):
-        if c.kcl[ci].function_name in skip:
-            continue
-        cell = ly.cell(ci)
-        parts = [kdb.Region(cell.shapes(li))] + [
-            shapes(i.cell_index).transformed(i.cplx_trans)
-            for i in cell.each_inst()]
-        found[ci] = kdb.Region()
-        for a, b in combinations(parts, 2):
-            if a.bbox().overlaps(b.bbox()):
-                found[ci] += a & b
-    # collect the overlaps in the coordinates of c
-    errors = found.get(c.cell_index(), kdb.Region())
-    it = kdb.RecursiveInstanceIterator(ly, c.kdb_cell)
-    while not it.at_end():
-        ci = it.inst_cell().cell_index()
-        if not found.get(ci, kdb.Region()).is_empty():
-            errors += found[ci].transformed(
-                it.trans() * it.inst_trans())
-        it.next()
-    return errors.merged()
+from gf_photonics_paper import collisions
 
 # a route whose end lies too close beside its start
 c = gf.Component()
@@ -1017,8 +941,9 @@ bus.move((45, 75))
 gf.routing.route_single(c, band.ports["o2"],
     bus.ports["o1"], cross_section="strip",
     start_straight_length=10)
-c.shapes(gf.get_layer("DRC_MARKER")).insert(
-    collisions(c).sized(round(0.5 / c.kcl.dbu)))
+errors = collisions(c)  # a KLayout region
+c.add_polygon(errors.sized(c.kcl.to_dbu(0.5)),
+              layer="DRC_MARKER")
 c
 
 # %% [markdown]
@@ -1028,18 +953,17 @@ c
 # %%
 #| label: case-test-site
 @gf.cell
-def test_site(dut: str = "tx_lane",
-              measurement: str = "spectrum",
-              x_grating_offset: float = 0):
+def test_site(dut="tx_lane", measurement="spectrum",
+              doe="", x_grating_offset: float = 0):
     c = gf.Component()
     # route the optical ports to grating couplers
     c << gf.routing.add_fiber_array(
-        gf.get_component(dut), with_loopback=True,
+        dut, with_loopback=True,
         straight_separation=10,  # as the bundles
         x_grating_offset=x_grating_offset)
     # metadata for the measurement & analysis pipeline
-    c.info["doe"] = dut
-    c.info["measurement"] = measurement
+    c.info.update({"doe": doe or dut,
+                   "measurement": measurement})
     return c
 
 test_site("tx_lane")
@@ -1050,67 +974,39 @@ test_site("tx_lane")
 # %% tags=["remove-stdout"]
 #| label: case-test-structures
 # cut-back structures: 16, 48 and 80 short phase
-# shifters in series, each one a test site
-for rows in (1, 3, 5):  # 16 devices per row
-    tx_pdk.register_cells(**{f"cutback_{16 * rows}":
-        partial(gf.components.cutback_component, cols=4,
-        rows=rows, component=eo_phase_shifter(length=2))})
-cutbacks = [test_site(f"cutback_{n}", "insertion_loss")
-            for n in (16, 48, 80)]
-# ring resonators with four coupling gaps
-for n in (150, 200, 250, 300):  # gap in nm
-    tx_pdk.register_cells(**{f"ring_{n}": partial(
-        gf.components.ring_single, gap=n / 1e3)})
-rings = [test_site(f"ring_{n}", "spectrum")
+# shifters in series (16 per row), as test sites
+ps = eo_phase_shifter(length=2)
+cutbacks = [test_site(gf.components.cutback_component(
+    cols=4, rows=r, component=ps), "insertion_loss",
+    f"cutback_{16 * r}") for r in (1, 3, 5)]
+# ring resonators with four coupling gaps (in nm)
+rings = [test_site(gf.components.ring_single(gap=n / 1e3),
+                   "spectrum", f"ring_{n}")
          for n in (150, 200, 250, 300)]
 
 # process control monitors for each layer
 layers = ("WG", "SLAB90", "M1", "M2", "M3")
 process_control = [
-    *[gf.components.litho_steps(layer=layer)  # resolution
-      for layer in layers],
-    *[gf.components.litho_calipers(layer1="WG", layer2=layer)
-      for layer in layers[1:]],  # overlay with WG
-    *[gf.components.resistance_meander(name=layer,  # sheet R
-        res_layer=layer, pad_layer=layer) for layer in layers[2:]],
-    gf.components.via_chain(),     # via resistance M1/M2
-    gf.components.verniers(),      # WG width and gap
-    gf.components.cdsem_all(),     # WG widths for the SEM
-    gf.components.align_wafer(),   # alignment mark
+    *[gf.components.litho_steps(layer=x)  # resolution
+      for x in layers],
+    *[gf.components.litho_calipers(layer1="WG",
+      layer2=x) for x in layers[1:]],  # overlay
+    *[gf.components.resistance_meander(  # sheet R
+      res_layer=x, pad_layer=x) for x in layers[2:]],
+    gf.components.via_chain(),    # via resistance
+    gf.components.verniers(),     # WG width and gap
+    gf.components.cdsem_all(),    # WG widths for SEM
+    gf.components.align_wafer(),  # alignment mark
 ]
 test_structures = cutbacks + rings + process_control
-gf.pack(test_structures, spacing=20)[0]  # an overview
 
 # %% [markdown]
 # ### 6.3 The complete chip
 
 # %%
 #| label: case-chip
-import klayout.db as kdb
-
-def place_free(c, cells, spacing=20, closing=100):
-    """Place cells, largest first, at the lowest free
-    spot between the existing structures of c."""
-    dbu = c.kcl.dbu
-    s, d = round(spacing / dbu), round(closing / dbu)
-    taken = kdb.Region()
-    for layer in c.kcl.layer_indexes():
-        taken += kdb.Region(c.begin_shapes_rec(layer))
-    taken = taken.sized(round(1 / dbu)).smoothed(round(0.5 / dbu))
-    # closing: gaps below 2 * closing count as taken
-    taken = taken.sized(d).sized(-d)
-    free = kdb.Region(c.ibbox()) - taken.sized(s)
-    taken = kdb.Region(c.ibbox().enlarged(c.ibbox().width())) - free
-    for cell in sorted(cells, key=lambda x: -x.ibbox().area()):
-        w, h = cell.ibbox().width(), cell.ibbox().height()
-        box = kdb.Box(-w // 2, -h // 2, w - w // 2, h - h // 2)
-        spots = free - taken.minkowski_sum(box)  # centers
-        p = min((p for poly in spots.each()
-                 for p in poly.each_point_hull()),
-                key=lambda p: (p.y, p.x))
-        ref = c << cell
-        ref.center = (p.x * dbu, p.y * dbu)
-        taken += kdb.Region(ref.ibbox()).sized(s)
+# helper of the paper (packs into the free space)
+from gf_photonics_paper import place_free
 
 @gf.cell
 def transceiver_chip() -> gf.Component:
@@ -1118,14 +1014,16 @@ def transceiver_chip() -> gf.Component:
     tx = content << test_site("tx_lane")
     rx = content << test_site("rx_lane", "photocurrent",
                               x_grating_offset=-200)
-    rx.xmin, rx.ymin = tx.xmax + 100, tx.ymin  # side by side
-    name = gf.components.text("TRX-1", size=50, layer="WG")
+    rx.xmin, rx.ymin = tx.xmax + 100, tx.ymin
+    # chip name and test structures between the lanes
+    name = gf.components.text("TRX-1", size=50)
     place_free(content, [name, *test_structures])
     chip = gf.Component()
     die = chip << gf.components.die(die_name=None,
         size=(content.xsize + 300, content.ysize + 300))
     chip.add_ref(content).center = die.center
-    assert collisions(chip, skip=("align_wafer",)).is_empty()
+    errors = collisions(chip, skip=["align_wafer"])
+    assert errors.is_empty()  # no waveguide overlaps
     return chip
 
 chip = transceiver_chip()
@@ -1169,22 +1067,17 @@ show_zoom(c, center=(-420, -90), size=300)
 #| label: case-thermal
 from collections import OrderedDict
 
-import shapely
 from femwell.thermal import solve_thermal
 from gf_photonics_paper import plot_field
 
 shapes, material = xs_to_polygons("strip_heater_metal",
     PDK.layer_stack, xspan=40, zspan=(-3, 3))
 sink = shapely.LineString([(-20, -3), (20, -3)])
-mesh = from_meshio(mesh_from_OrderedDict(
-    OrderedDict(sink=sink, **shapes), {},
-    default_resolution_max=0.4))
-
-basis0 = Basis(mesh, ElementTriP0())
+basis0 = fem_basis(OrderedDict(sink=sink, **shapes),
+                   fine=None, max_res=0.4)
 kappa = {"si": 148, "sio2": 1.38, "TiN": 28}  # W/(m K)
-k = basis0.zeros()
-for name, mat in material.items():  # W/(µm K)
-    k[basis0.get_dofs(elements=name)] = kappa[mat] * 1e-6
+k = assign(basis0, material,  # in W/(µm K)
+           {m: v * 1e-6 for m, v in kappa.items()})
 p = 1e-5  # heater power per length: 10 mW/mm, in W/µm
 q = p / shapes["heater_1"].area  # W/µm³
 basis, T = solve_thermal(basis0, k,

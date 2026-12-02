@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import re
 from collections import OrderedDict
+from typing import Any
 
 import gdsfactory as gf
 import shapely
 from gdsfactory.technology import LayerStack
 
-__all__ = ["xs_to_polygons"]
+__all__ = ["assign", "fem_basis", "xs_to_polygons"]
 
 
 def _base_layer_name(level_layer: object) -> str:
@@ -52,14 +53,16 @@ def xs_to_polygons(
 
     polygons: OrderedDict[str, shapely.Polygon] = OrderedDict()
     materials: dict[str, str] = {}
-    for i, section in enumerate(xs.sections):
-        if section.hidden:
+    config = xs.kcl.get_extrude_config(xs)
+    hidden = config.hidden if config else ()  # e.g. a port-only core
+    for i, section in enumerate(xs.get_sections()):  # absolute bounds
+        if i in hidden:
             continue
-        layer_name = gf.get_layer(section.layer).name
+        layer_name = section.layer.name  # a kdb.LayerInfo
         if layer_name not in levels:
             continue
         level_name, level = levels[layer_name]
-        x0, x1 = section.offset - section.width / 2, section.offset + section.width / 2
+        x0, x1 = section.section_min, section.section_max
         z0 = level.zmin
         key = f"{level_name}_{i}"
         polygons[key] = shapely.box(x0, z0, x1, z0 + level.thickness)
@@ -72,3 +75,29 @@ def xs_to_polygons(
     polygons["box"] = shapely.box(-xspan / 2, zspan[0], xspan / 2, 0)
     materials.update(clad=clad, box=box)
     return polygons, materials
+
+
+def fem_basis(shapes: dict, fine: str | None = "core", res: float = 0.01,
+              dist: float = 0.4, max_res: float = 0.3) -> Any:
+    """Mesh ``shapes`` with femwell/gmsh and return a piecewise-constant basis.
+
+    Regions whose name starts with ``fine`` are meshed with ``res`` (µm) up to a
+    distance ``dist`` from their boundary; elsewhere the mesh grows to ``max_res``.
+    """
+    from femwell.mesh import mesh_from_OrderedDict
+    from skfem import Basis, ElementTriP0
+    from skfem.io.meshio import from_meshio
+
+    refine = {k: {"resolution": res, "distance": dist}
+              for k in shapes if fine and k.startswith(fine)}
+    mesh = from_meshio(mesh_from_OrderedDict(OrderedDict(shapes), refine,
+                                             default_resolution_max=max_res))
+    return Basis(mesh, ElementTriP0())
+
+
+def assign(basis: Any, material: dict[str, str], values: dict[str, float]) -> Any:
+    """A material property (e.g. permittivity) on ``basis``, region by region."""
+    field = basis.zeros()
+    for region, mat in material.items():
+        field[basis.get_dofs(elements=region)] = values[mat]
+    return field

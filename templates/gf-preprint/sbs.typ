@@ -13,11 +13,12 @@
 //   the column    output fills the remaining width. If the caption fits below
 //                 the shorter column without extending beyond the taller one,
 //                 the caption is placed there (an image may shrink a little).
+//                 Portrait images are at most as tall as the code.
 //   equal         Otherwise both columns get the same height and the caption
 //                 spans the full width below the figure.
-//   stacked       Very wide layouts that would be tiny next to the code, and
-//                 images marked "wide", are placed below the code, both
-//                 spanning the text width.
+//   stacked       Images marked "wide" (and, as a safety net, extremely flat
+//                 layouts) are placed below the code, both spanning the text
+//                 width.
 //
 // A cell with several image outputs stacks them in the output column as
 // panels b, c, ...
@@ -41,11 +42,13 @@
 #let gutter = 8pt
 #let caption-gap = 4.5pt
 #let equal-tolerance = 0.15  // heights within 15 % count as equal
-#let min-beside = 0.25       // below this image/code height ratio: stack
+#let min-beside = 0.15       // below this image/code height ratio: stack
 #let max-shrink = 0.75       // images may shrink to 75 % to fit the caption
-#let max-stacked-height = 5.5cm
+#let max-tall = 1.0           // portrait images: at most this times the code height
+#let max-stacked-height = 6.5cm
 #let label-size = 7pt
 #let caption-slack = 0.05    // a caption may extend 5 % beyond the other column
+#let caption-size = 9pt      // captions are set slightly smaller than the body
 
 #let _float = state("sbs-float", true)
 /// Typeset all following code|result figures in place instead of floating.
@@ -248,6 +251,7 @@
 #let _manual-caption(args) = context {
   let n = counter(figure.where(kind: args.named.at("kind", default: image))).get().first()
   set par(justify: false)
+  set text(size: caption-size)
   set align(left)
   [#args.named.at("supplement", default: [Figure]) #n: #args.named.at("caption", default: [])]
 }
@@ -281,7 +285,7 @@
        aspect: nat.width / nat.height, max-w: if framed { 100cm } else { nat.width },
        style: if framed { (stroke: panel-stroke, inset: inset) } else { (inset: 0pt) })
     })
-    let nat-h(p) = _box-h(p, _fit(p, out-w - 2 * p.inset, none)) + 2 * p.inset
+    let nat-h(p) = _box-h(p, _fit(p, out-w - 2 * p.inset, max-tall * code-h - 2 * p.inset)) + 2 * p.inset
     let gaps = gutter * (parts.len() - 1)
     out-h = parts.map(nat-h).sum() + gaps
     out-panel = (h) => {
@@ -298,7 +302,7 @@
     let wide = p.meta.at("wide", default: false)
     if parts.len() == 1 and (wide or p.framed and out-h < min-beside * code-h) {
       let w = _fit(p, total - 2 * p.inset, max-stacked-height)
-      stack-panel = _panel(_image(p.source, w, p.meta), auto, auto, letter: "b", ..p.style)
+      stack-panel = _panel(align(center, _image(p.source, w, p.meta)), total, auto, letter: "b", ..p.style)
     }
   } else {
     shrink = 1
@@ -318,6 +322,15 @@
   }
 
   let equal(h) = _grid(code-panel(h), out-panel(h), (code-w, out-w), args)
+  // tall images: shrink them a little rather than set the caption below
+  // the code, if the caption then fits below the image (saves height)
+  if shrink < 1 and out-h >= code-h {
+    let room = code-h * (1 + caption-slack) - caption-gap - cap-h(out-w)
+    if room >= shrink * out-h {
+      return _grid(code-panel(code-h), _with-caption(out-panel(calc.min(out-h, room)), cap),
+        (code-w, out-w), args, caption: none)
+    }
+  }
   if calc.abs(out-h - code-h) <= equal-tolerance * code-h {
     return equal(calc.max(out-h, code-h))
   }
@@ -344,8 +357,15 @@
   equal(calc.max(code-h, shrink * out-h))
 })
 
+// The first line of a printed table (e.g. a pandas data frame) is its heading.
+#let _table-text(body) = {
+  show raw.line: it => if it.number == 1 { text(weight: "bold", it) } else { it }
+  body
+}
+
 // A single output panel (code hidden) at its natural width, the caption beside it.
 #let _beside(output, args) = layout(size => {
+  let output = _table-text(output)
   let w = measure(output).width + 2 * panel-inset
   let named = args.named
   named.insert("caption", none)
@@ -414,10 +434,11 @@
   layout(size => {
     let w = measure(body).width
     if w > 0.72 * size.width { return it }
-    block(breakable: false, std.grid(columns: (w, 1fr), column-gutter: 1.2em, align: (top, bottom),
+    block(breakable: false, std.grid(columns: (w, 1fr), column-gutter: 1.2em, align: (top, top),
       body,
       context {
-        set par(justify: true)
+        set par(justify: false)
+        set text(size: caption-size)
         set align(left)
         [Listing #it.counter.display(it.numbering): #it.caption.body]
       },
